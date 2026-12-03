@@ -67,6 +67,7 @@ def main(argv=None):
             return 0
         elif args.action == "api":
             seed(args.database)
+            services.bootstrap_index(args.database)
             web.serve()
             return 0
         else:

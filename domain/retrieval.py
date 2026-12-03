@@ -1,32 +1,12 @@
 """Rank lexical segments only while their authorized edition scope is current."""
 from collections import Counter
 from math import log
-import re
-from unicodedata import normalize
 
 from runtime.errors import BusinessError
 
-from domain import catalog, permissions
+from domain import catalog, indexing, permissions
 from domain.inputs import anonymous, code
-
-TOKENS = re.compile(r"[a-z0-9]+|[\u3040-\u30ff\u3400-\u9fff]+", re.I)
-HAN = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]+")
-PUBLIC_FIELDS = ("invented_title", "display_summary")
-PRIVATE_FIELDS = ("technique", "motif")
-WEIGHTS = {"invented_title": 3, "display_summary": 2, "technique": 1.5, "motif": 1.5, "labels": 1.1}
-STOP = {"and", "what", "how", "it", "this", "that", "was", "the", "many", "do", "of"}
-
-
-def tokens(value):
-    raw = TOKENS.findall(normalize("NFKC", value).casefold())
-    result = []
-    for item in raw:
-        if HAN.fullmatch(item):
-            result.extend(item)
-            result.extend(item[i:i+2] for i in range(len(item) - 1))
-        elif item not in STOP:
-            result.append(item)
-    return result
+from domain.lexis import PRIVATE_FIELDS, PUBLIC_FIELDS, WEIGHTS, tokens
 
 
 def allowed_fields(level):
@@ -45,20 +25,27 @@ def make_index(conn, allowed):
     return entries
 
 
-def rank(conn, allowed, query):
-    model = make_index(conn, allowed)
+def permitted_vectors(entry):
+    """Drop sections the pass cannot read; they never hit or score."""
+    sections = allowed_fields(entry["consent"]["level"])
+    return {field: vector for field, vector in entry["vectors"].items() if field in sections}
+
+
+def score_model(model, query):
     query_terms = set(tokens(query))
     if not query_terms:
         return []
     frequencies = Counter()
     for entry in model.values():
-        possible = set().union(*(row.keys() for row in entry["vectors"].values()))
+        vectors = permitted_vectors(entry)
+        possible = set().union(*(row.keys() for row in vectors.values()))
         frequencies.update(possible & query_terms)
     found = []
     for key, item in model.items():
+        vectors = permitted_vectors(item)
         matched = {}
         total = 0.0
-        for field, vector in item["vectors"].items():
+        for field, vector in vectors.items():
             hits = query_terms & vector.keys()
             if not any(len(token) >= 2 for token in hits):
                 continue
@@ -69,6 +56,15 @@ def rank(conn, allowed, query):
         if matched:
             found.append({"work": key, **item["consent"], "score": round(total, 5), "matched": matched})
     return sorted(found, key=lambda row: (-row["score"], row["work"]))[:6]
+
+
+def rank(conn, allowed, query):
+    # A whole request is answered from one index version. A building or
+    # incomplete index never serves; the live path tokenizes the same content.
+    model = indexing.load_active_model(conn, allowed)
+    if model is None:
+        model = make_index(conn, allowed)
+    return score_model(model, query)
 
 
 def explicit(conn, body, _role):

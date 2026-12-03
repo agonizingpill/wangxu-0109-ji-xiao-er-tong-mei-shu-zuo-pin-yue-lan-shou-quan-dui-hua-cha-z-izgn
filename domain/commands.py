@@ -1,5 +1,5 @@
 """Expose a scoped synthetic gallery with separate curatorial and pass interfaces."""
-from domain import catalog, dialogue, evidence, permissions, retrieval
+from domain import catalog, dialogue, evidence, indexing, permissions, retrieval
 
 ROLES = {"admin", "operator", "viewer"}
 CURATOR = {"admin", "operator"}
@@ -13,6 +13,8 @@ OPERATIONS = {
     "gallery.stats": (catalog.work_state, CURATOR),
     "gallery.provenance": (catalog.inspect_catalogue, CURATOR),
     "gallery.source_check": (catalog.check_source, CURATOR),
+    "search.index_status": (indexing.index_status, CURATOR),
+    "search.index_rebuild": (indexing.rebuild, ADMIN),
     "consent.record": (permissions.write_grant, ADMIN),
     "consent.history": (permissions.consent_history, ADMIN),
     "pass.issue": (permissions.issue, CURATOR),
@@ -46,3 +48,5 @@ def worker_once(conn):
     from domain.inputs import now
 
     conn.execute("UPDATE visitor_passes SET disabled=1 WHERE expires_at<=? AND disabled=0", (now(conn),))
+    # The curator's background pass also advances the resumable search index.
+    return indexing.index_once(conn)

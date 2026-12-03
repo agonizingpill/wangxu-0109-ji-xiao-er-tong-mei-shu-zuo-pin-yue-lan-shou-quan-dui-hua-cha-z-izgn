@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
 
 from runtime import dispatch, storage
@@ -43,6 +44,38 @@ def work():
     else:
         with storage.transaction() as conn:
             handler(conn)
+
+
+def bootstrap_index(path=None):
+    """Rebuild the search index when the gallery opens, in the background.
+
+    The first build does not block intake, revisions or searches: while it is
+    unfinished searches use the live tokenization path. Every pass is a short
+    resumable batch, so a crash mid-build simply continues on the next open.
+    """
+    def run():
+        logger = logging.getLogger(__name__)
+        failures = 0
+        while True:
+            try:
+                with storage.transaction(path) as conn:
+                    state = import_module("domain.indexing").index_once(conn)
+                failures = 0
+                if state["state"] == "active":
+                    logger.info("search index %s is active", state["active_version"])
+                    return
+                if state["state"] == "waiting_for_works":
+                    logger.info("search index build waits for registered works")
+                    return
+            except (OSError, sqlite3.Error, ValueError, RuntimeError):
+                failures += 1
+                logger.exception("search index build pass failed")
+                if failures >= 8:
+                    logger.error("search index bootstrap stopped after repeated failures")
+                    return
+            time.sleep(0.2)
+
+    threading.Thread(target=run, name="search-index-bootstrap", daemon=True).start()
 
 
 JOBS = {"worker": (work, 2), "audit": (attest, 3), "storage": (snapshot, 15)}
